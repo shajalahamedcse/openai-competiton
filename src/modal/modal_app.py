@@ -7,14 +7,13 @@ Usage:
   modal run modal_app.py::sweep                    # run all SWEEP_CONFIGS in parallel
   modal run modal_app.py::run_final_submission     # 8xH100, 3 seeds, official run (~$17)
 """
-from __future__ import annotations
-
 import os
 import re
 import subprocess
 import sys
 import time
 import uuid
+from typing import Optional
 
 import modal
 
@@ -219,7 +218,7 @@ def bootstrap_data(variant: str = "sp1024", train_shards: int = 80):
     image=image,
     max_containers=8,
 )
-def run_experiment(hparams: dict | None = None) -> dict:
+def run_experiment(hparams: Optional[dict] = None) -> dict:
     """
     Run one training experiment on a single H100.
 
@@ -344,7 +343,7 @@ SWEEP_CONFIGS: list[dict] = [
     timeout=2400,
     image=image,
 )
-def sweep(configs: list[dict] | None = None) -> list[dict]:
+def sweep(configs: Optional[list] = None) -> list:
     """Launch all sweep configs in parallel and return sorted results."""
     configs = configs or SWEEP_CONFIGS
     print(f"Launching {len(configs)} experiments in parallel...")
@@ -384,14 +383,14 @@ def sweep(configs: list[dict] | None = None) -> list[dict]:
 # Run: modal run modal_app.py::run_final_submission
 # ---------------------------------------------------------------------------
 @app.function(
-    gpu=modal.gpu.H100(count=8),
+    gpu="H100:8",
     volumes={DATA_MOUNT: fineweb_vol},
     timeout=1800,
     cpu=64,
     memory=262144,
     image=image,
 )
-def run_final_submission(hparams: dict | None = None, seeds: list[int] | None = None) -> list[dict]:
+def run_final_submission(hparams: Optional[dict] = None, seeds: Optional[list] = None) -> list:
     """
     Run final submission on 8×H100 with 3 seeds.
     Competition requires 3 seeds to show p<0.01 statistical significance.

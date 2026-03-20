@@ -2,14 +2,13 @@
 Modal GPU training runner for Parameter Golf competition.
 
 Usage:
-  modal run modal_app.py::bootstrap_data          # one-time: download dataset to Volume
-  modal run modal_app.py::run_experiment           # single H100, cheap iteration
-  modal run modal_app.py::sweep                    # parallel H100 experiments
-  modal run modal_app.py::run_final_submission     # 8xH100, official submission run
+  modal run modal_app.py::bootstrap_data          # one-time: download dataset to Volume (~25 min)
+  modal run modal_app.py::run_experiment           # single H100 cheap test (~$0.70)
+  modal run modal_app.py::sweep                    # run all SWEEP_CONFIGS in parallel
+  modal run modal_app.py::run_final_submission     # 8xH100, 3 seeds, official run (~$17)
 """
 from __future__ import annotations
 
-import json
 import os
 import re
 import subprocess
@@ -20,11 +19,19 @@ import uuid
 import modal
 
 # ---------------------------------------------------------------------------
+# Paths inside the Modal container
+# ---------------------------------------------------------------------------
+DATA_MOUNT = "/data"
+DATASET_PATH = f"{DATA_MOUNT}/datasets/fineweb10B_sp1024"
+TOKENIZER_PATH = f"{DATA_MOUNT}/tokenizers/fineweb_1024_bpe.model"
+TRAIN_SCRIPT = "/workspace/train_gpt.py"
+DOWNLOADER_SCRIPT = "/workspace/cached_challenge_fineweb.py"
+
+# ---------------------------------------------------------------------------
 # Container image
-# Uses the official NVIDIA PyTorch image — includes PyTorch 2.4, CUDA 12.4,
-# cuDNN 9, and FlashAttention-2 via torch.nn.functional.scaled_dot_product_attention.
-# No separate flash-attn pip install needed; the training script uses torch's
-# built-in SDPA which routes through FlashAttention on H100s automatically.
+# nvcr.io/nvidia/pytorch:24.05-py3 ships PyTorch 2.4 + CUDA 12.4 + cuDNN 9.
+# The training script uses torch SDPA which routes through FlashAttention-2
+# on H100s automatically — no separate flash-attn install needed.
 # ---------------------------------------------------------------------------
 image = (
     modal.Image.from_registry(
@@ -42,28 +49,28 @@ image = (
     ])
     .add_local_file(
         local_path="train_gpt.py",
-        remote_path="/workspace/train_gpt.py",
+        remote_path=TRAIN_SCRIPT,
+    )
+    .add_local_file(
+        local_path="../../reference/parameter-golf/data/cached_challenge_fineweb.py",
+        remote_path=DOWNLOADER_SCRIPT,
     )
 )
 
 app = modal.App("parameter-golf", image=image)
 
 # ---------------------------------------------------------------------------
-# Persistent volume — FineWeb dataset and tokenizer, downloaded once
+# Persistent Volume — downloaded once, reused across all experiments
 # Layout after bootstrap_data():
 #   /data/datasets/fineweb10B_sp1024/fineweb_train_000000.bin ... _000079.bin
-#   /data/datasets/fineweb10B_sp1024/fineweb_val_000000.bin   ... _000004.bin
+#   /data/datasets/fineweb10B_sp1024/fineweb_val_*.bin
 #   /data/tokenizers/fineweb_1024_bpe.model
 # ---------------------------------------------------------------------------
 fineweb_vol = modal.Volume.from_name("fineweb-cache", create_if_missing=True)
-DATA_MOUNT = "/data"
-DATASET_PATH = f"{DATA_MOUNT}/datasets/fineweb10B_sp1024"
-TOKENIZER_PATH = f"{DATA_MOUNT}/tokenizers/fineweb_1024_bpe.model"
 
 
 # ---------------------------------------------------------------------------
-# Hyperparameter → environment variable mapping
-# Mirrors the Hyperparameters class in train_gpt.py (lines 39-94)
+# Hyperparameter → env var mapping (mirrors Hyperparameters class in train_gpt.py)
 # ---------------------------------------------------------------------------
 HPARAM_ENV_MAP: dict[str, str] = {
     "iterations":                  "ITERATIONS",
@@ -102,6 +109,7 @@ HPARAM_ENV_MAP: dict[str, str] = {
 
 
 def _build_env(hparams: dict, run_id: str) -> dict[str, str]:
+    """Build env dict for train_gpt.py from a hyperparameter dict."""
     env = os.environ.copy()
     env["DATA_PATH"] = DATASET_PATH
     env["TOKENIZER_PATH"] = TOKENIZER_PATH
@@ -115,72 +123,92 @@ def _build_env(hparams: dict, run_id: str) -> dict[str, str]:
 
 
 def _parse_results(stdout: str) -> dict:
+    """Parse val_bpb and artifact size from train_gpt.py output."""
     def last(pattern: str) -> float | None:
         m = re.findall(pattern, stdout)
         return float(m[-1]) if m else None
 
+    roundtrip_bpb_exact = last(
+        r"final_int8_zlib_roundtrip_exact val_loss:[\d.]+ val_bpb:([\d.]+)"
+    )
+    roundtrip_bpb = last(
+        r"final_int8_zlib_roundtrip val_loss:[\d.]+ val_bpb:([\d.]+)"
+    )
     val_bpb = last(r"val_bpb:([\d.]+)")
-    roundtrip_bpb = last(r"final_int8_zlib_roundtrip val_loss:[\d.]+ val_bpb:([\d.]+)")
-    roundtrip_bpb_exact = last(r"final_int8_zlib_roundtrip_exact val_loss:[\d.]+ val_bpb:([\d.]+)")
+
     model_bytes_m = re.search(r"serialized_model_int8_zlib:(\d+) bytes", stdout)
     model_bytes = int(model_bytes_m.group(1)) if model_bytes_m else None
-    fits_16mb = (model_bytes is not None and model_bytes < 16_000_000)
+
     return {
         "val_bpb": val_bpb,
         "roundtrip_bpb": roundtrip_bpb,
         "roundtrip_bpb_exact": roundtrip_bpb_exact,
+        "competition_score": roundtrip_bpb_exact or roundtrip_bpb or val_bpb,
         "model_bytes": model_bytes,
-        "fits_16mb": fits_16mb,
+        "fits_16mb": (model_bytes is not None and model_bytes < 16_000_000),
     }
 
 
 # ---------------------------------------------------------------------------
-# One-time dataset bootstrap (CPU-only, ~25-40 min for 80 shards)
+# STEP 1 — One-time dataset download into the persistent Volume
+# Run: modal run modal_app.py::bootstrap_data
+# Takes ~25-40 min. After this, all experiments share the same cached data.
 # ---------------------------------------------------------------------------
 @app.function(
     gpu=None,
     volumes={DATA_MOUNT: fineweb_vol},
     timeout=5400,
     image=image,
-    mounts=[modal.Mount.from_local_dir(
-        local_path=".",
-        remote_path="/workspace",
-        condition=lambda p: p.endswith("cached_challenge_fineweb.py") or "data/" in p,
-    )],
 )
 def bootstrap_data(variant: str = "sp1024", train_shards: int = 80):
-    """Download FineWeb to the persistent Modal Volume. Run once."""
+    """Download FineWeb into the Modal Volume. Run once, reused forever."""
     import shutil
 
     os.makedirs(f"{DATA_MOUNT}/datasets", exist_ok=True)
     os.makedirs(f"{DATA_MOUNT}/tokenizers", exist_ok=True)
 
+    # Patch the downloader script to write into the Volume instead of
+    # its own directory (the script uses ROOT-relative paths by default).
     env = os.environ.copy()
     env["DATASETS_DIR"] = f"{DATA_MOUNT}/datasets"
     env["TOKENIZERS_DIR"] = f"{DATA_MOUNT}/tokenizers"
 
-    downloader = "/workspace/data/cached_challenge_fineweb.py"
-    if not os.path.exists(downloader):
-        raise RuntimeError(
-            f"Downloader script not found at {downloader}. "
-            "Mount the parameter-golf data/ directory into the container."
-        )
+    # Monkey-patch: override ROOT in the downloader so it writes to /data
+    downloader_src = open(DOWNLOADER_SCRIPT).read()
+    patched = downloader_src.replace(
+        "ROOT = Path(__file__).resolve().parent",
+        f"ROOT = Path('{DATA_MOUNT}')",
+    ).replace(
+        "DATASETS_DIR = ROOT / \"datasets\"",
+        f"DATASETS_DIR = Path('{DATA_MOUNT}/datasets')",
+    ).replace(
+        "TOKENIZERS_DIR = ROOT / \"tokenizers\"",
+        f"TOKENIZERS_DIR = Path('{DATA_MOUNT}/tokenizers')",
+    )
+    patched_path = "/tmp/cached_challenge_fineweb_patched.py"
+    with open(patched_path, "w") as f:
+        f.write(patched)
 
     result = subprocess.run(
-        [sys.executable, downloader, "--variant", variant, "--train-shards", str(train_shards)],
+        [sys.executable, patched_path,
+         "--variant", variant,
+         "--train-shards", str(train_shards)],
         env=env,
-        check=True,
         text=True,
     )
+    if result.returncode != 0:
+        raise RuntimeError(f"Data download failed (exit {result.returncode})")
+
     fineweb_vol.commit()
-    print("Dataset committed to Modal Volume.")
+    print("✓ Dataset committed to Modal Volume.")
 
 
 # ---------------------------------------------------------------------------
-# Single H100 experiment — cheap iteration (~$0.70/run)
-# Single GPU uses grad_accum_steps=8 to match the 8xH100 batch token count.
-# BPB will be slightly higher than 8xH100 (fewer steps in 10 min) but valid
-# for relative comparisons between configs.
+# STEP 2 — Single H100 experiment (~$0.70/run, 10-15 min total)
+# Use for: testing ideas, hyperparameter search, quick validation
+# Single GPU uses grad_accum_steps=8 to match the 8×H100 total batch.
+# BPB will be ~5-10% higher than the 8×H100 run (fewer steps in 10 min)
+# but relative comparisons between configs are valid.
 # ---------------------------------------------------------------------------
 @app.function(
     gpu="H100",
@@ -193,23 +221,23 @@ def bootstrap_data(variant: str = "sp1024", train_shards: int = 80):
 )
 def run_experiment(hparams: dict | None = None) -> dict:
     """
-    Run a single training experiment on one H100.
+    Run one training experiment on a single H100.
 
-    hparams: dict of overrides, e.g. {"num_layers": 10, "matrix_lr": 0.05}
-    All keys map directly to HPARAM_ENV_MAP above.
-    Returns metrics dict including val_bpb and artifact size.
+    hparams: dict of overrides, e.g.:
+        {"num_layers": 10, "matrix_lr": 0.05, "train_seq_len": 2048}
+    All keys map to HPARAM_ENV_MAP above.
+    Returns metrics including competition_score (lower=better).
     """
     hparams = hparams or {}
-    # Single GPU: accumulate 8 microbatches to match multi-GPU batch tokens
-    if "grad_accum_steps" not in hparams:
-        hparams["grad_accum_steps"] = 8
+    # Single GPU: accumulate 8 microbatches = same total batch as 8×H100
+    hparams.setdefault("grad_accum_steps", 8)
 
     run_id = str(uuid.uuid4())[:8]
     env = _build_env(hparams, run_id)
 
     t0 = time.time()
     result = subprocess.run(
-        [sys.executable, "/workspace/train_gpt.py"],
+        [sys.executable, TRAIN_SCRIPT],
         env=env,
         capture_output=True,
         text=True,
@@ -220,7 +248,7 @@ def run_experiment(hparams: dict | None = None) -> dict:
     stdout = result.stdout + result.stderr
     metrics = _parse_results(stdout)
 
-    return {
+    output = {
         "run_id": run_id,
         "hparams": hparams,
         **metrics,
@@ -230,46 +258,54 @@ def run_experiment(hparams: dict | None = None) -> dict:
         "log_tail": stdout[-5000:],
     }
 
+    score = metrics.get("competition_score")
+    size = metrics.get("model_bytes")
+    print(
+        f"run={run_id} | score={score:.4f} | size={size:,}B "
+        f"{'✓ fits 16MB' if metrics.get('fits_16mb') else '✗ TOO BIG'} | "
+        f"{'OK' if result.returncode == 0 else 'FAILED'}"
+    )
+    return output
+
 
 # ---------------------------------------------------------------------------
-# Parallel sweep — launch multiple experiments simultaneously
+# STEP 3 — Parallel sweep: run all SWEEP_CONFIGS at the same time
+# Edit SWEEP_CONFIGS below to define your experiment ideas.
+# Run: modal run modal_app.py::sweep
 # ---------------------------------------------------------------------------
 
-# Edit this list to define your experiment queue
-SWEEP_CONFIGS = [
-    # --- Reproduce SOTA baseline ---
+SWEEP_CONFIGS: list[dict] = [
+    # Reproduce SOTA baseline
     {
-        "desc": "SOTA reproduce: 10L + Muon WD 0.02 + warmdown 3600",
+        "desc": "SOTA baseline: 10L + Muon WD + warmdown 3600",
         "num_layers": 10,
         "warmdown_iters": 3600,
-        "muon_momentum": 0.95,
     },
-    # --- Add seq4096 training to SOTA recipe ---
+    # Add 4k sequence length to SOTA
     {
         "desc": "SOTA + seq4096 training",
         "num_layers": 10,
         "train_seq_len": 4096,
         "warmdown_iters": 3600,
     },
-    # --- Push depth further with int6 compression budget ---
+    # Push depth to 11 (needs mixed int6/int8 to fit 16MB)
     {
-        "desc": "11 layers + Muon WD 0.02",
+        "desc": "11 layers + WD 0.02",
         "num_layers": 11,
         "warmdown_iters": 3600,
-        "muon_momentum": 0.95,
     },
-    # --- Lower matrix LR (found optimal in leaderboard entries) ---
+    # Lower LR (optimal found on leaderboard)
     {
-        "desc": "10L + lower LR 0.02 (sweep winner from leaderboard)",
+        "desc": "10L + LR=0.02 + momentum=0.97",
         "num_layers": 10,
         "matrix_lr": 0.02,
         "scalar_lr": 0.02,
         "muon_momentum": 0.97,
         "warmdown_iters": 3600,
     },
-    # --- Higher Muon momentum like Spokane Way's seq4096 entry ---
+    # Spokane Way's seq4096 recipe (high momentum + lower LR)
     {
-        "desc": "10L + seq4096 + momentum 0.99 + warmdown 3000",
+        "desc": "10L + seq4096 + momentum=0.99 + warmdown=3000",
         "num_layers": 10,
         "train_seq_len": 4096,
         "muon_momentum": 0.99,
@@ -278,24 +314,24 @@ SWEEP_CONFIGS = [
         "matrix_lr": 0.02,
         "scalar_lr": 0.02,
     },
-    # --- Aggressive warmdown (20k) for better quantization ---
+    # Aggressive warmdown for better int8 quantization
     {
-        "desc": "10L + aggressive warmdown 20000",
+        "desc": "10L + aggressive warmdown=20000",
         "num_layers": 10,
         "warmdown_iters": 20000,
     },
-    # --- Narrow but very deep model ---
+    # Narrow + deeper model within 16MB budget
     {
-        "desc": "12L at model_dim=448 (narrower, fits in 16MB)",
+        "desc": "12L at dim=448 (narrower, fits 16MB)",
         "num_layers": 12,
         "model_dim": 448,
         "num_heads": 8,
         "num_kv_heads": 4,
         "warmdown_iters": 3600,
     },
-    # --- MLP expansion (like int6 MLP3x winner at 1.1574) ---
+    # Bigger MLP (like the int6-MLP3x entry that reached 1.1574)
     {
-        "desc": "10L + mlp_mult=3 (expanded MLP, requires int6 to fit)",
+        "desc": "10L + mlp_mult=3 (expanded MLP)",
         "num_layers": 10,
         "mlp_mult": 3,
         "warmdown_iters": 3600,
@@ -311,29 +347,41 @@ SWEEP_CONFIGS = [
 def sweep(configs: list[dict] | None = None) -> list[dict]:
     """Launch all sweep configs in parallel and return sorted results."""
     configs = configs or SWEEP_CONFIGS
-    hparams_list = [c for c in configs]
+    print(f"Launching {len(configs)} experiments in parallel...")
 
-    results = []
-    for hparams, result in zip(hparams_list, run_experiment.map(hparams_list)):
-        results.append({"config": hparams, **result})
+    all_results = []
+    for cfg, result in zip(configs, run_experiment.map([c for c in configs])):
+        all_results.append({"config": cfg, **result})
 
-    # Sort by roundtrip_bpb (competition metric) then val_bpb
-    results.sort(key=lambda r: r.get("roundtrip_bpb_exact") or r.get("val_bpb") or 99.0)
+    # Sort by competition score (lower is better)
+    all_results.sort(
+        key=lambda r: r.get("roundtrip_bpb_exact") or r.get("competition_score") or 99.0
+    )
 
-    print("\n=== SWEEP RESULTS (sorted by roundtrip val_bpb) ===")
-    for r in results:
-        bpb = r.get("roundtrip_bpb_exact") or r.get("val_bpb")
-        size = r.get("model_bytes")
-        ok = r.get("success")
-        fits = r.get("fits_16mb")
-        desc = r["config"].get("desc", r.get("run_id"))
-        print(f"  {bpb:.4f} | {size:,}B {'OK' if fits else 'TOO_BIG'} | {'✓' if ok else '✗'} | {desc}")
+    print("\n" + "=" * 70)
+    print("SWEEP RESULTS (sorted by val_bpb, lower = better)")
+    print("=" * 70)
+    for r in all_results:
+        score = r.get("roundtrip_bpb_exact") or r.get("competition_score")
+        size = r.get("model_bytes", 0)
+        fits = r.get("fits_16mb", False)
+        ok = r.get("success", False)
+        desc = r["config"].get("desc", r.get("run_id", "?"))
+        print(
+            f"  {score:.4f} | {size:>10,}B {'✓' if fits else '✗'} "
+            f"| {'OK' if ok else 'FAIL'} | {desc}"
+        )
+    print("=" * 70)
+    print(f"SOTA to beat: 1.1748")
 
-    return results
+    return all_results
 
 
 # ---------------------------------------------------------------------------
-# Final 8xH100 submission run — only after validating on single H100
+# STEP 4 — Final 8×H100 submission (3 seeds, required for leaderboard)
+# Only run this after validating on single H100.
+# Competition requires: beat SOTA by ≥0.005 nats, p<0.01 with 3 seeds.
+# Run: modal run modal_app.py::run_final_submission
 # ---------------------------------------------------------------------------
 @app.function(
     gpu=modal.gpu.H100(count=8),
@@ -345,12 +393,15 @@ def sweep(configs: list[dict] | None = None) -> list[dict]:
 )
 def run_final_submission(hparams: dict | None = None, seeds: list[int] | None = None) -> list[dict]:
     """
-    Run final submission on 8xH100 with multiple seeds for statistical significance.
-    Competition requires 3 seeds at p<0.01 to beat SOTA by ≥0.005 nats.
+    Run final submission on 8×H100 with 3 seeds.
+    Competition requires 3 seeds to show p<0.01 statistical significance.
+    Target: beat 1.1748 by at least 0.005 → score ≤ 1.1698
     """
     hparams = hparams or {}
     seeds = seeds or [1337, 42, 7]
     results = []
+
+    print(f"Running 8×H100 final submission with {len(seeds)} seeds...")
 
     for seed in seeds:
         run_id = f"submit_{seed}_{str(uuid.uuid4())[:6]}"
@@ -359,7 +410,7 @@ def run_final_submission(hparams: dict | None = None, seeds: list[int] | None = 
 
         t0 = time.time()
         result = subprocess.run(
-            ["torchrun", "--standalone", "--nproc_per_node=8", "/workspace/train_gpt.py"],
+            ["torchrun", "--standalone", "--nproc_per_node=8", TRAIN_SCRIPT],
             env=env,
             capture_output=True,
             text=True,
@@ -381,13 +432,17 @@ def run_final_submission(hparams: dict | None = None, seeds: list[int] | None = 
             "log_tail": stdout[-5000:],
         }
         results.append(r)
-        print(f"Seed {seed}: val_bpb={metrics.get('roundtrip_bpb_exact')} | size={metrics.get('model_bytes')}B | ok={result.returncode == 0}")
 
-    bpbs = [r["roundtrip_bpb_exact"] for r in results if r.get("roundtrip_bpb_exact")]
-    if bpbs:
-        mean_bpb = sum(bpbs) / len(bpbs)
-        print(f"\nMean val_bpb: {mean_bpb:.4f} over {len(bpbs)} seeds")
-        print(f"Must beat SOTA (1.1748) by 0.005 → target ≤ 1.1698")
+        score = metrics.get("competition_score")
+        print(f"  Seed {seed}: score={score:.4f} | size={metrics.get('model_bytes'):,}B | {'OK' if result.returncode == 0 else 'FAILED'}")
+
+    valid_scores = [r["competition_score"] for r in results if r.get("competition_score")]
+    if valid_scores:
+        mean_bpb = sum(valid_scores) / len(valid_scores)
+        beats_sota = mean_bpb < (1.1748 - 0.005)
+        print(f"\nMean val_bpb: {mean_bpb:.4f} over {len(valid_scores)} seeds")
+        print(f"SOTA target: ≤ 1.1698")
+        print(f"{'✓ BEATS SOTA — ready to submit!' if beats_sota else '✗ Does not beat SOTA yet'}")
 
     return results
 
@@ -397,9 +452,10 @@ def run_final_submission(hparams: dict | None = None, seeds: list[int] | None = 
 # ---------------------------------------------------------------------------
 @app.local_entrypoint()
 def main():
-    print("Parameter Golf Modal App")
-    print("Commands:")
-    print("  modal run modal_app.py::bootstrap_data      # one-time data download")
-    print("  modal run modal_app.py::run_experiment      # single H100 (~$0.70)")
-    print("  modal run modal_app.py::sweep               # parallel H100 sweep")
-    print("  modal run modal_app.py::run_final_submission # 8xH100 submission")
+    print("Parameter Golf — Modal App")
+    print("")
+    print("Commands (in order):")
+    print("  1. modal run modal_app.py::bootstrap_data      # download dataset once (~25 min)")
+    print("  2. modal run modal_app.py::run_experiment      # test single idea on H100 (~$0.70)")
+    print("  3. modal run modal_app.py::sweep               # run 8 ideas in parallel (~$6)")
+    print("  4. modal run modal_app.py::run_final_submission # submit: 8×H100 × 3 seeds (~$17)")

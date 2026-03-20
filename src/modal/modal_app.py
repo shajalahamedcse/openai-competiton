@@ -27,16 +27,16 @@ DOWNLOADER_SCRIPT = "/workspace/cached_challenge_fineweb.py"
 
 # ---------------------------------------------------------------------------
 # Container image
-# nvcr.io/nvidia/pytorch:24.05-py3 ships PyTorch 2.4 + CUDA 12.4 + cuDNN 9.
-# The training script uses torch SDPA which routes through FlashAttention-2
-# on H100s automatically — no separate flash-attn install needed.
+# Using debian_slim + pip-installed PyTorch to avoid the protobuf conflict
+# that the NVIDIA NGC image causes with Modal's runtime (modal_proto uses
+# protobuf API removed in protobuf 4.x, which NGC ships by default).
+# PyTorch 2.4 + CUDA 12.4 installed via the official torch index.
+# SDPA with FlashAttention-2 works on H100 via torch's built-in kernel.
 # ---------------------------------------------------------------------------
 image = (
-    modal.Image.from_registry(
-        "nvcr.io/nvidia/pytorch:24.05-py3",
-        add_python="3.11",
-    )
-    .pip_install([
+    modal.Image.debian_slim(python_version="3.11")
+    .pip_install(
+        "torch==2.4.0",
         "numpy",
         "sentencepiece",
         "huggingface-hub",
@@ -44,7 +44,8 @@ image = (
         "tqdm",
         "typing-extensions==4.15.0",
         "setuptools",
-    ])
+        extra_index_url="https://download.pytorch.org/whl/cu124",
+    )
     .add_local_file(
         local_path="train_gpt.py",
         remote_path=TRAIN_SCRIPT,

@@ -35,23 +35,23 @@ mlx-check:
 # Modal — GPU Cloud (H100 / A100)
 # ════════════════════════════════════════════════════════════════════════════
 
-## One-time: upload FineWeb dataset to Modal Volume
+## One-time: download FineWeb dataset to Modal Volume (~25 min, run once)
 modal-setup:
-	cd $(MODAL_DIR) && modal run modal_app.py::download_dataset
+	cd $(MODAL_DIR) && modal run modal_app.py::bootstrap_data
 
-## Single A100 experiment (cheap, ~$3/hr)
+## Single H100 experiment (~$0.70/run, good for testing ideas)
 modal-exp:
 	cd $(MODAL_DIR) && modal run modal_app.py::run_experiment
 
-## Run all EXPERIMENT_CONFIGS in parallel on A100s
-modal-parallel:
-	cd $(MODAL_DIR) && modal run modal_app.py::run_parallel_experiments
+## Run all SWEEP_CONFIGS in parallel on H100s (edit SWEEP_CONFIGS in modal_app.py)
+modal-sweep:
+	cd $(MODAL_DIR) && modal run modal_app.py::sweep
 
-## Final 8xH100 submission run
+## Final 8xH100 submission run (3 seeds, ~$17 total)
 modal-submit:
-	@echo "WARNING: This costs ~\$$40/hr on 8xH100. Ctrl-C to abort."
+	@echo "WARNING: 8xH100 run, ~\$$17 for 3 seeds. Ctrl-C to abort."
 	@sleep 3
-	cd $(MODAL_DIR) && modal run modal_app.py::run_submission
+	cd $(MODAL_DIR) && modal run modal_app.py::run_final_submission
 
 # ════════════════════════════════════════════════════════════════════════════
 # Status

@@ -13,7 +13,6 @@ import subprocess
 import sys
 import time
 import uuid
-from typing import Optional
 
 import modal
 
@@ -218,16 +217,17 @@ def bootstrap_data(variant: str = "sp1024", train_shards: int = 80):
     image=image,
     max_containers=8,
 )
-def run_experiment(hparams: Optional[dict] = None) -> dict:
+def run_experiment(hparams: str = "{}") -> dict:
     """
     Run one training experiment on a single H100.
 
-    hparams: dict of overrides, e.g.:
-        {"num_layers": 10, "matrix_lr": 0.05, "train_seq_len": 2048}
+    hparams: JSON string of overrides, e.g.:
+        '{"num_layers": 10, "matrix_lr": 0.05, "train_seq_len": 2048}'
     All keys map to HPARAM_ENV_MAP above.
     Returns metrics including competition_score (lower=better).
     """
-    hparams = hparams or {}
+    import json
+    hparams = json.loads(hparams) if isinstance(hparams, str) else (hparams or {})
     # Single GPU: accumulate 8 microbatches = same total batch as 8×H100
     hparams.setdefault("grad_accum_steps", 8)
 
@@ -343,13 +343,16 @@ SWEEP_CONFIGS: list[dict] = [
     timeout=2400,
     image=image,
 )
-def sweep(configs: Optional[list] = None) -> list:
+def sweep(configs: str = "") -> list:
     """Launch all sweep configs in parallel and return sorted results."""
-    configs = configs or SWEEP_CONFIGS
-    print(f"Launching {len(configs)} experiments in parallel...")
+    import json
+    cfg_list = json.loads(configs) if configs else SWEEP_CONFIGS
+    print(f"Launching {len(cfg_list)} experiments in parallel...")
 
+    # Pass each config as a JSON string (run_experiment now takes str)
+    hparam_strs = [json.dumps(c) for c in cfg_list]
     all_results = []
-    for cfg, result in zip(configs, run_experiment.map([c for c in configs])):
+    for cfg, result in zip(cfg_list, run_experiment.map(hparam_strs)):
         all_results.append({"config": cfg, **result})
 
     # Sort by competition score (lower is better)
@@ -390,14 +393,17 @@ def sweep(configs: Optional[list] = None) -> list:
     memory=262144,
     image=image,
 )
-def run_final_submission(hparams: Optional[dict] = None, seeds: Optional[list] = None) -> list:
+def run_final_submission(hparams: str = "{}", seeds: str = "") -> list:
     """
     Run final submission on 8×H100 with 3 seeds.
+    hparams: JSON string, e.g. '{"num_layers":10,"warmdown_iters":3600}'
+    seeds: comma-separated string, e.g. "1337,42,7" (default: "1337,42,7")
     Competition requires 3 seeds to show p<0.01 statistical significance.
     Target: beat 1.1748 by at least 0.005 → score ≤ 1.1698
     """
-    hparams = hparams or {}
-    seeds = seeds or [1337, 42, 7]
+    import json
+    hparams = json.loads(hparams) if isinstance(hparams, str) else (hparams or {})
+    seeds = [int(s) for s in seeds.split(",")] if seeds else [1337, 42, 7]
     results = []
 
     print(f"Running 8×H100 final submission with {len(seeds)} seeds...")

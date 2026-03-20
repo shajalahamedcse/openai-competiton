@@ -26,32 +26,38 @@ The 16 MB limit means we can't just make the model bigger. We have to be clever 
 
 ## Our workflow — the 3-stage pipeline
 
+We use **two research environments** running in parallel:
+
 ```
-┌─────────────────────────────────────────────────────────────┐
-│  Stage 1: Mac (Apple Silicon)                               │
-│  • 5-minute experiments                                     │
-│  • Fast, free, ~20 ideas per day                            │
-│  • Find what works locally first                            │
-└──────────────────────┬──────────────────────────────────────┘
-                       │ promising idea found
-                       ▼
-┌─────────────────────────────────────────────────────────────┐
-│  Stage 2: Modal A100 (cloud GPU)                            │
-│  • ~$0.70 per experiment                                    │
-│  • Same training script as the real competition             │
-│  • Confirm the idea works on real GPU hardware              │
-└──────────────────────┬──────────────────────────────────────┘
-                       │ confirmed improvement
-                       ▼
-┌─────────────────────────────────────────────────────────────┐
-│  Stage 3: Modal 8×H100 (competition hardware)               │
-│  • ~$17 for 3 seeds (required for submission)               │
-│  • Run 3 times with different seeds, average the score      │
-│  • Submit to leaderboard as a pull request                  │
-└─────────────────────────────────────────────────────────────┘
+Mac (Apple Silicon)                    Modal Cloud (H100 GPU)
+────────────────────                   ───────────────────────
+• 5-min experiments, free              • 10-min experiments, ~$0.70 each
+• MLX framework (Apple GPU)            • Real PyTorch + CUDA on H100
+• Good for: quick architecture ideas   • Good for: exact competition scores
+• Metric: relative improvement         • Metric: exact val_bpb that matches leaderboard
+• src/mlx/train.py                     • src/modal/train_gpt.py + modal_app.py
+        │                                        │
+        └──────────┬──────────────────────────────┘
+                   │ both feed into
+                   ▼
+        ┌──────────────────────┐
+        │  Modal 8×H100        │
+        │  Final submission    │
+        │  3 seeds, ~$17 total │
+        │  → leaderboard PR    │
+        └──────────────────────┘
 ```
 
-**Why 3 stages?** Because 8×H100 is expensive. We don't want to spend $17 on an idea that doesn't work. The Mac lets us filter out bad ideas for free.
+**Why run both?**
+- Mac is *free and instant* — great for filtering out clearly bad ideas in 5 minutes
+- Modal H100 gives *exact competition-grade scores* — the same hardware class as the final 8×H100 run
+- Running them in parallel means we never have idle time: while Modal runs a 10-min GPU experiment, the Mac can run 2 quick tests
+
+**Why Modal instead of just Mac?**
+- Mac uses MLX (Apple's GPU framework) — the competition uses PyTorch + CUDA
+- An idea that works on Mac may not transfer perfectly to H100
+- Modal gives us real H100 results for ~$0.70, so we can validate before spending $17 on the final run
+- We can run **8 Modal experiments at the same time** (parallel sweep) — that's 80 minutes of GPU work done in 10 minutes wall-clock time
 
 ---
 
@@ -234,21 +240,47 @@ competition/
 ## Commands cheat sheet
 
 ```bash
-# Mac experiments
+# Mac experiments (Apple Silicon, free, 5 min each)
 make mlx-setup       # one-time: download data (already done)
 make mlx-run         # run a 5-minute experiment
 make mlx-check       # read the val_bpb result from last run
 make mlx-baseline    # re-run to establish your hardware baseline
 
-# Cloud GPU (Modal)
-make modal-setup     # one-time: upload dataset to Modal (~25 min)
-make modal-exp       # single H100 experiment (~$0.70)
-make modal-sweep     # run 8 experiments in parallel (~$6)
+# Modal GPU experiments (H100 cloud, paid)
+make modal-setup     # one-time: upload dataset to Modal Volume (~25 min)
+make modal-exp       # single H100 experiment (~$0.70, ~12 min)
+make modal-sweep     # run 8 ideas in parallel (~$6 total, ~12 min wall-clock)
 make modal-submit    # final 8×H100 submission (3 seeds, ~$17)
 
 # Status
 make status          # see results from both Mac and Modal
 ```
+
+## Modal parallel research — how it works
+
+When you run `make modal-sweep`, Modal launches all 8 experiments **at the same time** on separate H100 machines:
+
+```
+You run:  modal run modal_app.py::sweep
+          │
+          ├─▶ H100 #1: SOTA baseline (10L)         ─┐
+          ├─▶ H100 #2: SOTA + seq4096               │
+          ├─▶ H100 #3: 11 layers                    │  all running
+          ├─▶ H100 #4: lower LR (0.02)              │  simultaneously
+          ├─▶ H100 #5: seq4096 + momentum=0.99      │  (~12 min total)
+          ├─▶ H100 #6: aggressive warmdown=20000     │
+          ├─▶ H100 #7: narrow+deep (12L, dim=448)   │
+          └─▶ H100 #8: expanded MLP (mlp_mult=3)   ─┘
+          │
+          └─▶ Results printed, sorted by score
+```
+
+Each experiment runs the real competition training script (`train_gpt.py`) for 10 minutes on a real H100. This gives us **exact leaderboard-comparable scores** — not approximations.
+
+**Cost breakdown:**
+- 8 × H100 × 12 min = ~$5-6 total
+- If one config gets a good score, we then run it on 8×H100 × 3 seeds = ~$17 for the final submission
+- Total budget for a full research cycle: ~$25
 
 ---
 

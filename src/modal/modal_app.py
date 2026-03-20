@@ -260,11 +260,15 @@ def run_experiment(hparams: str = "{}") -> dict:
 
     score = metrics.get("competition_score")
     size = metrics.get("model_bytes")
-    print(
-        f"run={run_id} | score={score:.4f} | size={size:,}B "
-        f"{'✓ fits 16MB' if metrics.get('fits_16mb') else '✗ TOO BIG'} | "
-        f"{'OK' if result.returncode == 0 else 'FAILED'}"
-    )
+    score_str = f"{score:.4f}" if score is not None else "FAILED"
+    size_str = f"{size:,}B" if size is not None else "N/A"
+    fits_str = "✓ fits 16MB" if metrics.get("fits_16mb") else "✗ TOO BIG"
+    ok_str = "OK" if result.returncode == 0 else f"FAILED(rc={result.returncode})"
+    print(f"run={run_id} | score={score_str} | size={size_str} | {fits_str} | {ok_str}")
+    if result.returncode != 0:
+        # Print last 2k of log so we can see the actual training error
+        print("=== TRAINING LOG (last 2000 chars) ===")
+        print(stdout[-2000:])
     return output
 
 

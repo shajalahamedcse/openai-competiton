@@ -7,6 +7,7 @@ Usage:
   modal run modal_app.py::sweep                    # run all SWEEP_CONFIGS in parallel
   modal run modal_app.py::run_final_submission     # 8xH100, 3 seeds, official run (~$17)
 """
+import json
 import os
 import re
 import subprocess
@@ -36,7 +37,7 @@ DOWNLOADER_SCRIPT = "/workspace/cached_challenge_fineweb.py"
 image = (
     modal.Image.debian_slim(python_version="3.11")
     .pip_install(
-        "torch==2.4.0",
+        "torch==2.5.1",
         "numpy",
         "sentencepiece",
         "huggingface-hub",
@@ -44,6 +45,7 @@ image = (
         "tqdm",
         "typing-extensions==4.15.0",
         "setuptools",
+        "kernels",
         extra_index_url="https://download.pytorch.org/whl/cu124",
     )
     .add_local_file(
@@ -77,6 +79,8 @@ HPARAM_ENV_MAP: dict[str, str] = {
     "warmup_steps":                "WARMUP_STEPS",
     "train_batch_tokens":          "TRAIN_BATCH_TOKENS",
     "train_seq_len":               "TRAIN_SEQ_LEN",
+    "eval_seq_len":                "EVAL_SEQ_LEN",
+    "eval_stride":                 "EVAL_STRIDE",
     "max_wallclock_seconds":       "MAX_WALLCLOCK_SECONDS",
     "val_loss_every":              "VAL_LOSS_EVERY",
     "val_batch_size":              "VAL_BATCH_SIZE",
@@ -104,6 +108,8 @@ HPARAM_ENV_MAP: dict[str, str] = {
     "muon_momentum_warmup_steps":  "MUON_MOMENTUM_WARMUP_STEPS",
     "grad_clip_norm":              "GRAD_CLIP_NORM",
     "grad_accum_steps":            "GRAD_ACCUM_STEPS",
+    "xsa_layers":                  "XSA_LAYERS",
+    "ve_layers":                   "VE_LAYERS",
 }
 
 
@@ -114,6 +120,9 @@ def _build_env(hparams: dict, run_id: str) -> dict[str, str]:
     env["TOKENIZER_PATH"] = TOKENIZER_PATH
     env["VOCAB_SIZE"] = str(hparams.get("vocab_size", 1024))
     env["RUN_ID"] = run_id
+    # NCCL: extend heartbeat timeout so torch.compile doesn't look like a hang
+    env["TORCH_NCCL_HEARTBEAT_TIMEOUT_SEC"] = "1800"
+    env["NCCL_ASYNC_ERROR_HANDLING"] = "1"
     for key, envvar in HPARAM_ENV_MAP.items():
         if key in hparams:
             val = hparams[key]
@@ -135,7 +144,7 @@ def _parse_results(stdout: str) -> dict:
     )
     val_bpb = last(r"val_bpb:([\d.]+)")
 
-    model_bytes_m = re.search(r"serialized_model_int8_zlib:(\d+) bytes", stdout)
+    model_bytes_m = re.search(r"Serialized model int8.zlib: (\d+) bytes", stdout)
     model_bytes = int(model_bytes_m.group(1)) if model_bytes_m else None
 
     return {
@@ -153,16 +162,18 @@ def _parse_results(stdout: str) -> dict:
 # Run: modal run modal_app.py::bootstrap_data
 # Takes ~25-40 min. After this, all experiments share the same cached data.
 # ---------------------------------------------------------------------------
+HF_SECRET = modal.Secret.from_name("huggingface-token")
+
+
 @app.function(
     gpu=None,
     volumes={DATA_MOUNT: fineweb_vol},
     timeout=5400,
     image=image,
+    secrets=[HF_SECRET],
 )
 def bootstrap_data(variant: str = "sp1024", train_shards: int = 80):
     """Download FineWeb into the Modal Volume. Run once, reused forever."""
-    import shutil
-
     os.makedirs(f"{DATA_MOUNT}/datasets", exist_ok=True)
     os.makedirs(f"{DATA_MOUNT}/tokenizers", exist_ok=True)
 
@@ -217,6 +228,7 @@ def bootstrap_data(variant: str = "sp1024", train_shards: int = 80):
     memory=65536,
     image=image,
     max_containers=8,
+    secrets=[HF_SECRET],
 )
 def run_experiment(hparams: str = "{}") -> dict:
     """
@@ -233,8 +245,20 @@ def run_experiment(hparams: str = "{}") -> dict:
     hparams.setdefault("grad_accum_steps", 8)
 
     run_id = str(uuid.uuid4())[:8]
-    env = _build_env(hparams, run_id)
+    print(f"[STAGE 1/4] run={run_id} | Parsed hparams: {hparams}")
 
+    env = _build_env(hparams, run_id)
+    print(f"[STAGE 2/4] run={run_id} | Env built. DATA_PATH={env.get('DATA_PATH')} TOKENIZER_PATH={env.get('TOKENIZER_PATH')}")
+
+    # Verify data exists before launching training
+    import glob as _glob
+    data_files = _glob.glob(f"{DATASET_PATH}/*.bin")
+    tok_exists = os.path.exists(TOKENIZER_PATH)
+    print(f"[STAGE 3/4] run={run_id} | Data check: {len(data_files)} .bin shards found | tokenizer={'OK' if tok_exists else 'MISSING'}")
+    if not data_files or not tok_exists:
+        raise RuntimeError(f"Data not ready! shards={len(data_files)} tokenizer={'OK' if tok_exists else 'MISSING'}. Run bootstrap_data first.")
+
+    print(f"[STAGE 4/4] run={run_id} | Launching train_gpt.py ...")
     t0 = time.time()
     result = subprocess.run(
         [sys.executable, TRAIN_SCRIPT],
@@ -264,11 +288,85 @@ def run_experiment(hparams: str = "{}") -> dict:
     size_str = f"{size:,}B" if size is not None else "N/A"
     fits_str = "✓ fits 16MB" if metrics.get("fits_16mb") else "✗ TOO BIG"
     ok_str = "OK" if result.returncode == 0 else f"FAILED(rc={result.returncode})"
-    print(f"run={run_id} | score={score_str} | size={size_str} | {fits_str} | {ok_str}")
+    print(f"[RESULT] run={run_id} | score={score_str} | size={size_str} | {fits_str} | {ok_str} | {round(elapsed)}s")
     if result.returncode != 0:
-        # Print last 2k of log so we can see the actual training error
-        print("=== TRAINING LOG (last 2000 chars) ===")
-        print(stdout[-2000:])
+        print(f"=== TRAINING LOG (last 3000 chars) for run={run_id} ===")
+        print(stdout[-3000:])
+    return output
+
+
+# ---------------------------------------------------------------------------
+# STEP 2b — Single 8×H100 experiment (~$5/run, exact competition speed)
+# Use this instead of run_experiment when you want real competition-grade speed.
+# 8 GPUs train in parallel = ~8× more steps in 10 min vs 1 GPU + grad_accum.
+# Run: modal run modal_app.py::run_experiment_8gpu
+# ---------------------------------------------------------------------------
+@app.function(
+    gpu="H100:8",
+    volumes={DATA_MOUNT: fineweb_vol},
+    timeout=1800,
+    cpu=64,
+    memory=262144,
+    image=image,
+    secrets=[HF_SECRET],
+)
+def run_experiment_8gpu(hparams: str = "{}") -> dict:
+    """
+    Run one training experiment on 8×H100 — exact competition conditions.
+    hparams: JSON string, e.g. '{"num_layers": 10, "warmdown_iters": 3600}'
+    This gives the real competition score (same GPU count, same wall-clock).
+    """
+    import json
+    hparams = json.loads(hparams) if isinstance(hparams, str) else (hparams or {})
+    hparams.setdefault("eval_stride", 64)   # SOTA sliding window eval
+
+    run_id = str(uuid.uuid4())[:8]
+    print(f"[STAGE 1/4] run={run_id} | 8×H100 | hparams: {hparams}")
+
+    env = _build_env(hparams, run_id)
+    print(f"[STAGE 2/4] run={run_id} | Env built. DATA_PATH={env.get('DATA_PATH')}")
+
+    import glob as _glob
+    data_files = _glob.glob(f"{DATASET_PATH}/*.bin")
+    tok_exists = os.path.exists(TOKENIZER_PATH)
+    print(f"[STAGE 3/4] run={run_id} | Data: {len(data_files)} shards | tokenizer={'OK' if tok_exists else 'MISSING'}")
+    if not data_files or not tok_exists:
+        raise RuntimeError(f"Data not ready! shards={len(data_files)} tokenizer={'OK' if tok_exists else 'MISSING'}")
+
+    print(f"[STAGE 4/4] run={run_id} | Launching torchrun 8×H100 ...")
+    t0 = time.time()
+    result = subprocess.run(
+        ["torchrun", "--standalone", "--nproc_per_node=8", TRAIN_SCRIPT],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=1700,
+        cwd="/workspace",
+    )
+    elapsed = time.time() - t0
+    stdout = result.stdout + result.stderr
+    metrics = _parse_results(stdout)
+
+    output = {
+        "run_id": run_id,
+        "hparams": hparams,
+        **metrics,
+        "training_seconds": round(elapsed),
+        "returncode": result.returncode,
+        "success": result.returncode == 0,
+        "log_tail": stdout[-5000:],
+    }
+
+    score = metrics.get("competition_score")
+    size = metrics.get("model_bytes")
+    score_str = f"{score:.4f}" if score is not None else "FAILED"
+    size_str = f"{size:,}B" if size is not None else "N/A"
+    fits_str = "✓ fits 16MB" if metrics.get("fits_16mb") else "✗ TOO BIG"
+    ok_str = "OK" if result.returncode == 0 else f"FAILED(rc={result.returncode})"
+    print(f"[RESULT] run={run_id} | score={score_str} | size={size_str} | {fits_str} | {ok_str} | {round(elapsed)}s")
+    if result.returncode != 0:
+        print(f"=== TRAINING LOG (last 3000 chars) for run={run_id} ===")
+        print(stdout[-3000:])
     return output
 
 
@@ -340,6 +438,24 @@ SWEEP_CONFIGS: list[dict] = [
         "mlp_mult": 3,
         "warmdown_iters": 3600,
     },
+    # S18 VE: value embeddings, last 2 layers (augments v with gated token lookup)
+    {
+        "desc": "S18-VE2: 11L + seq4096 + ve_layers=2",
+        "num_layers": 11,
+        "train_seq_len": 4096,
+        "eval_stride": 64,
+        "warmdown_iters": 3600,
+        "ve_layers": 2,
+    },
+    # S18 VE alternating (matches autoresearch-mlx pattern)
+    {
+        "desc": "S18-VE-alt: 11L + seq4096 + ve_layers=-1 (alternating)",
+        "num_layers": 11,
+        "train_seq_len": 4096,
+        "eval_stride": 64,
+        "warmdown_iters": 3600,
+        "ve_layers": -1,
+    },
 ]
 
 
@@ -347,6 +463,7 @@ SWEEP_CONFIGS: list[dict] = [
     gpu=None,
     timeout=2400,
     image=image,
+    secrets=[HF_SECRET],
 )
 def sweep(configs: str = "") -> list:
     """Launch all sweep configs in parallel and return sorted results."""
@@ -379,7 +496,7 @@ def sweep(configs: str = "") -> list:
             f"| {'OK' if ok else 'FAIL'} | {desc}"
         )
     print("=" * 70)
-    print(f"SOTA to beat: 1.1748")
+    print("SOTA to beat: 1.1748")
 
     return all_results
 
@@ -390,71 +507,61 @@ def sweep(configs: str = "") -> list:
 # Competition requires: beat SOTA by ≥0.005 nats, p<0.01 with 3 seeds.
 # Run: modal run modal_app.py::run_final_submission
 # ---------------------------------------------------------------------------
-@app.function(
-    gpu="H100:8",
-    volumes={DATA_MOUNT: fineweb_vol},
-    timeout=1800,
-    cpu=64,
-    memory=262144,
-    image=image,
-)
-def run_final_submission(hparams: str = "{}", seeds: str = "") -> list:
+@app.local_entrypoint()
+def run_final_submission(hparams: str = "{}", seeds: str = ""):
     """
-    Run final submission on 8×H100 with 3 seeds.
-    hparams: JSON string, e.g. '{"num_layers":10,"warmdown_iters":3600}'
-    seeds: comma-separated string, e.g. "1337,42,7" (default: "1337,42,7")
+    Run final submission: 3 seeds in PARALLEL on separate 8×H100 containers.
+    Each seed is an independent run_experiment_8gpu call → all 3 finish in ~22 min.
+    Sequential would take ~66 min and timeout. Parallel = same cost, 3× faster.
+
+    Usage:
+      modal run modal_app.py::run_final_submission
+      modal run modal_app.py::run_final_submission --hparams '{"num_layers":10,"train_seq_len":4096}' --seeds "1337,42,7"
+
     Competition requires 3 seeds to show p<0.01 statistical significance.
-    Target: beat 1.1748 by at least 0.005 → score ≤ 1.1698
     """
-    import json
-    hparams = json.loads(hparams) if isinstance(hparams, str) else (hparams or {})
-    seeds = [int(s) for s in seeds.split(",")] if seeds else [1337, 42, 7]
-    results = []
+    base_hparams = json.loads(hparams) if hparams else {}
+    seed_list = [int(s) for s in seeds.split(",")] if seeds else [1337, 42, 7]
 
-    print(f"Running 8×H100 final submission with {len(seeds)} seeds...")
+    # Build one hparams dict per seed
+    per_seed_hparams = [
+        json.dumps({**base_hparams, "seed": seed})
+        for seed in seed_list
+    ]
 
-    for seed in seeds:
-        run_id = f"submit_{seed}_{str(uuid.uuid4())[:6]}"
-        run_hparams = {**hparams, "seed": seed}
-        env = _build_env(run_hparams, run_id)
+    print(f"\n{'='*60}")
+    print(f"  FINAL SUBMISSION — {len(seed_list)} seeds in parallel on 8×H100")
+    print(f"  Base hparams: {base_hparams or '(defaults)'}")
+    print(f"  Seeds: {seed_list}")
+    print(f"  Estimated cost: ~${len(seed_list) * 5} | wall time: ~22 min")
+    print(f"{'='*60}\n")
 
-        t0 = time.time()
-        result = subprocess.run(
-            ["torchrun", "--standalone", "--nproc_per_node=8", TRAIN_SCRIPT],
-            env=env,
-            capture_output=True,
-            text=True,
-            timeout=1700,
-            cwd="/workspace",
-        )
-        elapsed = time.time() - t0
-        stdout = result.stdout + result.stderr
-        metrics = _parse_results(stdout)
+    # Run all seeds in parallel via .map()
+    results = list(run_experiment_8gpu.map(per_seed_hparams))
 
-        r = {
-            "run_id": run_id,
-            "seed": seed,
-            "hparams": run_hparams,
-            **metrics,
-            "training_seconds": round(elapsed),
-            "returncode": result.returncode,
-            "success": result.returncode == 0,
-            "log_tail": stdout[-5000:],
-        }
-        results.append(r)
+    # Summary
+    print(f"\n{'='*60}")
+    print(f"  SUBMISSION RESULTS")
+    print(f"{'='*60}")
+    scores = []
+    for seed, r in zip(seed_list, results):
+        score = r.get("competition_score")
+        size = r.get("model_bytes", 0)
+        ok = r.get("success", False)
+        print(f"  seed={seed}: score={f'{score:.4f}' if score else 'FAILED'} | size={size:,}B | {'✓' if ok else '✗ FAILED'}")
+        if score:
+            scores.append(score)
 
-        score = metrics.get("competition_score")
-        print(f"  Seed {seed}: score={score:.4f} | size={metrics.get('model_bytes'):,}B | {'OK' if result.returncode == 0 else 'FAILED'}")
-
-    valid_scores = [r["competition_score"] for r in results if r.get("competition_score")]
-    if valid_scores:
-        mean_bpb = sum(valid_scores) / len(valid_scores)
-        beats_sota = mean_bpb < (1.1748 - 0.005)
-        print(f"\nMean val_bpb: {mean_bpb:.4f} over {len(valid_scores)} seeds")
-        print(f"SOTA target: ≤ 1.1698")
-        print(f"{'✓ BEATS SOTA — ready to submit!' if beats_sota else '✗ Does not beat SOTA yet'}")
-
-    return results
+    if scores:
+        mean = sum(scores) / len(scores)
+        std = (sum((s - mean) ** 2 for s in scores) / len(scores)) ** 0.5
+        beats_sota = mean < (1.1748 - 0.005)
+        print(f"\n  Mean val_bpb : {mean:.4f}")
+        print(f"  Std          : {std:.4f}")
+        print(f"  SOTA target  : ≤ 1.1698 (beat by 0.005)")
+        print(f"  {'✓ BEATS SOTA — ready to PR!' if beats_sota else f'✗ Does not beat SOTA (gap: {mean - 1.1748:+.4f})'}")
+        print(f"\n  For leaderboard PR: scores={scores}")
+    print(f"{'='*60}")
 
 
 # ---------------------------------------------------------------------------
